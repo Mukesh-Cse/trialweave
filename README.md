@@ -2,7 +2,7 @@
 
 **Help systematic review teams group publications by the trial that produced them, with evidence for every proposed link.**
 
-Research and design stage. The recommendation is to fund a two-week validation pilot before committing to a four-month build. The project has no implementation or measured performance yet.
+**Pilot stage · MVP on hold.** The GitHub-hosted screen used 65 public PubMed records. Title matching recovered 28.27% of same-trial pairs with identifiers masked. The TF-IDF model recovered 20.68%. Both produced 13 false pairs. These are exploratory registry-label results. Reviewer time and adjudicated accuracy remain unmeasured. [Pilot results and reviewer protocol](pilot/README.md) [GitHub Actions run](https://github.com/Mukesh-Cse/trialweave/actions/runs/51984772289)
 
 ## Why this problem
 
