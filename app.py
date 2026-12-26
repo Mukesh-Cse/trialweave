@@ -17,6 +17,9 @@ from fastapi.responses import FileResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
+from fastapi import Request
+from prometheus_client import generate_latest, Histogram, CONTENT_TYPE_LATEST
+from intelligence import compare, initialize, similarities, rerank, MODEL
 from engine import ingest, rank
 
 users = json.loads(os.environ["REVIEWERS"])
@@ -42,7 +45,7 @@ def process():
         if not job:
             return False
         try:
-            rows = rank(ingest(job["kind"], job["source"]))
+            rows = rank(ingest(job["kind"], job["source"]), lambda texts: similarities(conn, job["id"], texts))
         except Exception as exc:
             message = str(exc) if isinstance(exc, ValueError) else "Import failed. Retry later."
             log.warning("import_failed id=%s type=%s", job["id"], type(exc).__name__)
@@ -77,6 +80,7 @@ async def lifespan(app):
             review uuid REFERENCES reviews, revision integer, report integer,
             actor text, previous jsonb, decision jsonb, at timestamptz DEFAULT now(),
             PRIMARY KEY(review,revision))""")
+        initialize(conn)
     stop = threading.Event()
     thread = threading.Thread(target=worker, args=(stop,), daemon=True)
     thread.start()
@@ -86,6 +90,22 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+latency = Histogram("trialweave_request_seconds", "HTTP duration", ["method"])
+
+
+@app.middleware("http")
+async def measure(request: Request, call_next):
+    with latency.labels(request.method).time():
+        response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/metrics")
+def metrics(owner=Depends(reviewer)):
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 class Import(BaseModel):
@@ -109,6 +129,7 @@ def get_review(conn, key, owner, lock=False):
     if not row:
         raise HTTPException(404, "Review unavailable")
     row.pop("source")
+    row["learned"] = rerank(row["reports"], row["decisions"])
     return row
 
 
@@ -218,3 +239,21 @@ def export(key: UUID, owner=Depends(reviewer)):
                 decision.get("reason", "")]))
     return Response(stream.getvalue(), media_type="text/csv", headers={
         "Content-Disposition": f'attachment; filename="review-{key}-v{row["revision"]}.csv"'})
+
+
+@app.post("/reviews/{key}/compare/{first}/{second}")
+def evidence(key: UUID, first: int, second: int, owner=Depends(reviewer)):
+    with db() as conn:
+        row = get_review(conn, key, owner)
+        if first == second or min(first, second) < 1 or max(first, second) > len(row["reports"]):
+            raise HTTPException(422, "Select two different reports")
+        params = (key, first, second, MODEL)
+        stored = conn.execute("""SELECT result FROM evidence WHERE review=%s AND first_id=%s
+            AND second_id=%s AND model=%s""", params).fetchone()
+        if stored:
+            return dict(cached=True, **stored["result"])
+        result = compare(row["reports"][first-1], row["reports"][second-1])
+        if result["method"] == MODEL:
+            conn.execute("INSERT INTO evidence VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                         (*params, Jsonb(result)))
+        return dict(cached=False, **result)

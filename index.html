@@ -114,7 +114,7 @@ function render(){
   el('download').href='/reviews/'+review.id+'/export'
   const decisions=review.decisions
   const completed=Object.values(decisions).filter(d=>d.action!=='defer').length
-  el('progress').textContent=completed+' of '+review.reports.length+' resolved · Revision '+review.revision
+  el('progress').textContent=completed+' of '+review.reports.length+' resolved · Revision '+review.revision+(review.learned?' · Feedback ranking':'')
   el('queue').replaceChildren()
   for(const item of review.reports){
     const button=node('button',item.title,item.id===selected?'active':'')
@@ -137,6 +137,22 @@ function render(){
     const label=decisions[match.id]?.studies.join(', ') || 'Unassigned'
     box.prepend(node('p','Report '+match.id+' · '+label))
     box.append(node('p',match.reasons.join(' · '),match.caution?'caution':'muted'))
+    const button=node('button','Compare evidence')
+    const output=node('div','')
+    button.onclick=async()=>{
+      button.disabled=true
+      output.textContent='Selecting source passages…'
+      try{
+        const result=await api('/reviews/'+review.id+'/compare/'+selected+'/'+match.id,{})
+        output.replaceChildren(node('small',result.method+(result.cached?' · cached':'')))
+        for(const span of result.evidence){
+          output.append(node('p','Report '+span.report+' · '+span.field+' ['+span.start+', '+span.end+')'))
+          output.append(node('blockquote',span.text))
+        }
+      }catch(e){output.textContent=e.message}
+      finally{button.disabled=false}
+    }
+    box.append(button,output)
     el('neighbors').append(box)
   }
 }

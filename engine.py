@@ -81,11 +81,12 @@ def ingest(kind, text):
     return result
 
 
-def rank(rows):
+def rank(rows, semantic=None):
     texts = [ID.sub("", r["title"] + " " + r["abstract"]) for r in rows]
     matrix = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5),
                              max_features=40000).fit_transform(["report " + t for t in texts])
     similarities = (matrix @ matrix.T).toarray()
+    dense = semantic(texts) if semantic else None
     for i, row in enumerate(rows):
         neighbors = []
         authors = set(filter(None, row["authors"].lower().split(";")))
@@ -94,6 +95,9 @@ def rank(rows):
                 continue
             reasons = []
             score = float(similarities[i, j])
+            if dense is not None:
+                score = 0.6 * score + 0.4 * float(dense[i, j])
+                reasons.append(f"Semantic similarity {dense[i, j]:.2f}")
             shared = set(row["ids"]) & set(other["ids"])
             repeated = any(row[key] and row[key] == other[key] for key in ("doi", "pmid"))
             conflict = bool(row["ids"] and other["ids"] and not shared)
@@ -115,6 +119,8 @@ def rank(rows):
                 reasons.append("Multiple trial identifiers")
             reasons.append(f"Text similarity {similarities[i, j]:.2f}")
             neighbors.append(dict(id=other["id"], score=round(score, 5),
+                                  features=[float(similarities[i, j]), float(dense[i, j]) if dense is not None else 0,
+                                            min(5, len(overlap)), int(bool(shared)), int(conflict), int(repeated)],
                                   reasons=reasons, caution=conflict or multiple))
         row["neighbors"] = sorted(neighbors, key=lambda n: -n["score"])[:10]
     return rows

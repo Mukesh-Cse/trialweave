@@ -18,10 +18,13 @@ jobs:
           docker compose up --build -d > /tmp/compose.log 2>&1 || { tail -60 /tmp/compose.log; exit 1; }
           curl --retry 30 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8000/health
       - run: |
+          docker compose exec -T models ollama pull all-minilm > /tmp/encoder.log 2>&1 || { tail -c 1000 /tmp/encoder.log; exit 1; }
+          docker compose exec -T models ollama pull qwen2.5:0.5b > /tmp/llm.log 2>&1 || { tail -c 1000 /tmp/llm.log; exit 1; }
           pip install -q requests playwright
           python -m playwright install chromium --only-shell
           python -m unittest discover -s pilot
           python tests/e2e.py
+          python tests/models.py
           python tests/recovery.py
           docker compose exec -T api python benchmark.py
           docker compose cp api:/tmp/metrics.json metrics.json
