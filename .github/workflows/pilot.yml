@@ -18,10 +18,13 @@ jobs:
           python-version: '3.12'
       - run: python -m unittest discover -s pilot
       - run: python pilot/screen.py
+      - run: python pilot/worksheets.py
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: public-pilot-result
-          path: pilot-result.json
+          path: |
+            pilot-result.json
+            worksheets/
           if-no-files-found: warn
           retention-days: 14

@@ -13,9 +13,16 @@ class PilotTests(unittest.TestCase):
 
     def test_abstentions_count_as_misses(self):
         cases = {"a": ("SPRINT", report("SPRINT")), "b": ("SPRINT", report("No match"))}
-        result = evaluate(cases, predict)
+        result = evaluate(cases, {"a": "SPRINT", "b": None})
         self.assertEqual(result["fn"], 1)
         self.assertIsNone(result["precision"])
+
+    def test_false_merge_and_missing_decision(self):
+        cases = {"a": ("SPRINT", report("a")), "b": ("ACCORD", report("b"))}
+        result = evaluate(cases, {"a": "SPRINT", "b": "SPRINT"})
+        self.assertEqual(result["fp"], 1)
+        with self.assertRaises(ValueError):
+            evaluate(cases, {"a": "SPRINT"})
 
     def test_ambiguous_reports(self):
         assign = ranker({"SPRINT": [report("SPRINT")], "ACCORD": [report("ACCORD")]})

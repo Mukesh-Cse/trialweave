@@ -54,28 +54,6 @@ def parse(record):
     return Report("".join(title.itertext()), abstract, authors)
 
 
-def fetch():
-    """Sample by registry ID, not by whether the acronym appears in the title."""
-    records = {}
-    for family, (nct, _) in TRIALS.items():
-        query = f'{nct}[si] AND journal article[pt] NOT review[pt]'
-        root = request("esearch", term=query, retmax=24, sort="pub date")
-        ids = [node.text for node in root.findall("IdList/Id")]
-        if not ids:
-            continue
-        xml = request("efetch", id=",".join(ids), retmode="xml")
-        for record in xml.findall("PubmedArticle/MedlineCitation"):
-            pmid = record.findtext("PMID")
-            title = record.find("Article/ArticleTitle")
-            if title is None:
-                continue
-            registry_ids = {t.upper() for t in record.itertext() for t in ID.findall(t)}
-            if registry_ids != {nct}:
-                continue
-            records[pmid] = (family, parse(record))
-    return records
-
-
 def tokenize(title):
     return set(WORDS.findall(ID.sub("", title).lower())) - STOP
 
@@ -86,8 +64,9 @@ def predict(report):
     return hits[0] if len(hits) == 1 else None
 
 
-def evaluate(records, assign):
-    predictions = {pmid: assign(report) for pmid, (_, report) in records.items()}
+def evaluate(records, predictions):
+    if set(predictions) != set(records):
+        raise ValueError("Predictions must cover the entire cohort")
     tp = fp = fn = 0
     for a, b in combinations(records, 2):
         same = records[a][0] == records[b][0]
@@ -173,13 +152,16 @@ def ranker(anchors):
 def main():
     records, anchors, multi = fetch_pinned()
     assign = ranker(anchors)
+    baseline = {pmid: predict(report) for pmid, (_, report) in records.items()}
+    decisions = {pmid: assign(report) for pmid, (_, report) in records.items()}
     results = {
         "sample": dict(Counter(family for family, _ in records.values())),
         "n": len(records),
-        "masked_title_alias": evaluate(records, predict),
-        "masked_anchor_tfidf": evaluate(records, assign),
+        "masked_title_alias": evaluate(records, baseline),
+        "masked_anchor_tfidf": evaluate(records, decisions),
         "multi_trial_deferred": assign(multi) is None,
-        "decisions": {pmid: assign(report) for pmid, (_, report) in records.items()},
+        "baseline_decisions": baseline,
+        "decisions": decisions,
         "label": "single PubMed registry ID, unadjudicated",
     }
     print(json.dumps(results, indent=2))
