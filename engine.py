@@ -1,11 +1,10 @@
 """Parse reports and rank neighbors. All suggestions require adjudication."""
-from collections import Counter
-import numpy as np
 import csv
 import io
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 
+import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from pilot.screen import ID, parse, request
 
@@ -111,7 +110,9 @@ def context_scores(rows, texts):
     try:
         matrix = phrases.fit_transform(texts)
         scores = 0.6 * (matrix @ matrix.T).toarray()
-    except ValueError:
+    except ValueError as exc:
+        if "empty vocabulary" not in str(exc) and "no terms remain" not in str(exc).lower():
+            raise
         # Very short reports can have no repeated phrases.
         scores = np.zeros((len(rows), len(rows)))
     for i, group in enumerate(terms):
@@ -163,6 +164,8 @@ def rank(rows, semantic=None, *, enhanced=True):
                 common = terms[i] & terms[j]
                 if common:
                     reasons.append("Shared terms " + ", ".join(sorted(common)))
+                if support[i, j] >= 0.5:
+                    reasons.append("Similar neighboring reports")
                 score += min(1.0, context[i, j] + 0.55 * support[i, j])
             shared = set(row["ids"]) & set(other["ids"])
             repeated = any(row[key] and row[key] == other[key] for key in ("doi", "pmid"))
