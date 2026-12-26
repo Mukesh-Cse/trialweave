@@ -1,36 +1,43 @@
 # TrialWeave
 
-**Help systematic review teams group publications by the trial that produced them, with evidence for every proposed link.**
+Review clinical trial publications in a private workspace. Import reports, compare related papers, assign one or more study names, and export a revisioned CSV. Every grouping is an explicit reviewer decision.
 
-**Pilot stage · MVP on hold.** The GitHub-hosted screen used 65 public PubMed records. Title matching recovered 28.27% of same-trial pairs with identifiers masked. The TF-IDF model recovered 20.68%. Both produced 13 false pairs. These are exploratory registry-label results. Reviewer time and adjudicated accuracy remain unmeasured. [Pilot results and reviewer protocol](pilot/README.md) [GitHub Actions run](https://github.com/Mukesh-Cse/trialweave/actions/runs/51984772289)
+## Run on GitHub
 
-## Why this problem
+Open **Code → Codespaces → Create codespace on main** in GitHub. Use a Docker-enabled codespace. In its terminal, run the following commands. Store the generated password in a password manager before closing the session.
 
-Reviewers search for papers but synthesize evidence by study. A protocol, a primary paper and a later follow-up can describe the same experiment. Two similar papers may also describe different trials. A mistaken split risks counting participants twice. A mistaken merge can hide an independent study. Cochrane describes manual linking and Covidence documents the reviewer’s merge workflow. [Cochrane Handbook §4.6](https://www.cochrane.org/authors/handbooks-and-manuals/handbook/current/chapter-04) [Covidence](https://support.covidence.org/help/merging-and-unmerging-studies)
+```bash
+export DB_PASSWORD="$(openssl rand -hex 24)"
+export REVIEW_PASSWORD="$(openssl rand -hex 24)"
+export REVIEWERS="{\"reviewer\":\"$REVIEW_PASSWORD\"}"
+echo "$REVIEW_PASSWORD"
+docker compose up --build -d
+```
 
-A study of 133 randomized trials found 1,030 related publications through citation tracking. That illustrates the scale of the relationship problem in one sample. It does not establish how many reports a typical reviewer must process or how much time a tool would save. [Study](https://pubmed.ncbi.nlm.nih.gov/32360508/)
+Open private forwarded port 8000 and sign in as **reviewer**. Keep the port private and use HTTPS. The default Compose configuration limits the API to loopback. PostgreSQL uses a named volume. Retain the database password when recreating the deployment. Set REVIEWERS to a JSON object mapping usernames to unique high-entropy passwords. Each username owns a separate review list.
 
-Existing tools are strong. Aggregator learned article-pair similarity and clustered reports. Trials to Publications combines ML, registry references and full-text identifiers. The proposed differentiator is a review-specific queue that shows conflicting evidence, tests group consistency, supports multi-trial papers and records reversible decisions. This is a product hypothesis to test with users. [Aggregator](https://pubmed.ncbi.nlm.nih.gov/33215068/) [Trials to Publications](https://pubmed.ncbi.nlm.nih.gov/42035165/)
+## Try a complete review
 
-## A concrete decision
+1. Select **Use SPRINT and ACCORD example**, then **Import reports**. PubMed supplies four publications including a combined analysis. Review the title, abstract, identifiers and neighboring reports.
+2. Assign the primary report and cognitive follow-up to SPRINT. Use ACCORD for the diabetes trial. For the combined analysis, enter both names separated by a comma. Check the original publication before accepting a relationship.
+3. Review **History**, undo a decision and inspect the new revision. **Keep separate** records a standalone report. **Defer** marks an unresolved decision. Export includes pending and deferred rows. Each accepted membership has a separate row.
+4. To resume, choose the saved review in the header. Reload a stale tab before saving if another tab changed the review.
 
-| Report | Evidence | Expected reviewer action |
-|---|---|---|
-| [SPRINT primary report](https://pubmed.ncbi.nlm.nih.gov/26551272/) | 9,361 randomized participants without diabetes. | Create a SPRINT study. |
-| [SPRINT cognitive follow-up](https://pubmed.ncbi.nlm.nih.gov/39819096/) | Secondary analysis with extended follow-up. | Attach to SPRINT and retain its distinct role. |
-| [ACCORD blood pressure](https://pubmed.ncbi.nlm.nih.gov/20228401/) | Same systolic targets, 4,733 participants with type 2 diabetes. | Keep separate. |
+CSV input uses UTF-8 with a title column. Optional columns are pmid, doi, nct, abstract and authors. Separate authors with semicolons. RIS supports TI/T1, AB/N2, AU/A1, DO, N1 and ER. Imports preserve repeated reports. Enter 2–100 PubMed IDs or import 2–500 CSV/RIS records up to three million characters. Use only material authorized for processing.
 
-The expected outcome is two studies with three reports. The system should surface both the shared treatment targets and the conflicting population evidence. The reviewer decides.
+## Service design
 
-## Investment case
+- FastAPI serves the browser and the API documented at /docs. Use HTTP Basic over HTTPS. POST /reviews enqueues work. A client-supplied UUID identifies a retry. The worker claims a PostgreSQL row with a transaction lock and processes one import at a time per API process. An interrupted transaction releases the claim. A failed import remains visible and can be resubmitted as a new review.
+- Character n-gram TF-IDF ranks report text. Shared authors, registry mentions and publication identifiers contribute additional evidence. Conflicting and multiple trial IDs display warnings. Scores are uncalibrated. Report role suggestions use title rules. A shared ID can be a background reference.
+- Each save checks the revision while locking the review, writes the decision and appends an audit event atomically. Undo restores the previous state of that report. A second undo reverses that restoration.
+- GET /health checks database connectivity. Inspect service activity with `docker compose logs api`. Back up the PostgreSQL volume before maintenance. The current service uses basic authentication and isolated personal workspaces. Institutional SSO, shared adjudication, automated backups and managed hosting remain future work.
 
-The first users are evidence synthesis teams, research librarians and review consultancies. The likely buyer is a team lead accountable for review quality and turnaround. Start with a per-review pilot. Estimate labor value from measured hours saved times the team's loaded hourly cost, less verification and operating costs. Test repeat use before considering a subscription. Public evidence supports the workflow. Customer demand and pricing remain unvalidated.
+## Verification
 
-The primary target is **30% less active reviewer time per 100 reports without an increase in mistaken merges**. Require cited evidence and explicit review of uncertainties. Compare with manual practice, exact identifiers, classical ML, a standard LLM and naive RAG. If a simple baseline delivers the same benefit, use it.
+[Integration workflow](.github/workflows/integration.yml) runs PostgreSQL and the application in Docker, exercises API authorization, stale writes, RIS and CSV imports, live PubMed retrieval, Chromium interaction, history and downloads. Its artifact contains a screenshot and retrieval metrics. The benchmark masks NCT identifiers in text and compares against a control using the reference labels as identifiers. The control demonstrates the effect of identifiers by construction. Pair assignment and candidate retrieval measure different tasks.
 
-## Research and engineering plan
+The [first successful integration run](https://github.com/Mukesh-Cse/trialweave/actions/runs/51985818828) measured 70.31% precision@10 and 33.90% recall@10 on 65 masked reports. The identifier control reached 100% and 48.39% respectively. Each report has more than ten relevant neighbors. No method can recover them all in ten suggestions. These proxy labels measure retrieval within three known trial families. Independent reviewer accuracy and time savings remain unmeasured.
 
-- [Opportunity assessment](docs/opportunities.md) · 16 ranked problems, evidence, scores and investment decision.
-- [Product and system design](docs/design.md) · User journey, architecture, data rights, ingestion, retrieval, model selection and deployment.
-- [Evaluation protocol](docs/evaluation.md) · Pilot, reference labels, baselines, targets, ablations and release gates.
-- [Engineering roadmap](docs/roadmap.md) · Seven milestones, module responsibilities, risks, demonstrations and interview questions.
+[Public-data pilot](pilot/README.md) · [Research](docs/opportunities.md) · [Proposed architecture](docs/design.md) · [Evaluation protocol](docs/evaluation.md) · [Longer-term roadmap](docs/roadmap.md)
+
+The design documents describe optional and future capabilities. This release uses deterministic evidence checks and text matching. It has no external model dependency. It does not perform autonomous merges or offer clinical recommendations.

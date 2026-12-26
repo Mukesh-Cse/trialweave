@@ -34,12 +34,25 @@ class Integration(unittest.TestCase):
         self.assertEqual(requests.post(endpoint, auth=AUTH, json=decision).status_code, 409)
         rows = list(csv.DictReader(io.StringIO(requests.get(url + "/export", auth=AUTH).text)))
         self.assertEqual([r["study"] for r in rows], ["ACCORD", "SPRINT", ""])
+        second = url + "/reports/2"
+        conflict = dict(revision=1, action="assign", studies=["SPRINT"])
+        self.assertEqual(requests.post(second, auth=AUTH, json=conflict).status_code, 422)
+        conflict["reason"] = "Verified alias in test fixture"
+        self.assertEqual(requests.post(second, auth=AUTH, json=conflict).status_code, 200)
+        for action in ("separate", "defer"):
+            change = dict(revision=conflict["revision"] + 1, action=action)
+            response = requests.post(second, auth=AUTH, json=change)
+            self.assertEqual(response.json()["decisions"]["2"]["action"], action)
+            conflict["revision"] += 1
         self.assertEqual(create("csv", "title\nonly one")[1]["state"], "failed")
 
     def test_pubmed(self):
         _, data = create("pmid", "26551272,39819096,20228401,37646208")
         self.assertEqual(data["state"], "ready", data["error"])
         self.assertEqual(len(data["reports"]), 4)
+        neighbors = data["reports"][0]["neighbors"]
+        self.assertEqual(neighbors[0]["id"], 2)
+        self.assertTrue(next(n for n in neighbors if n["id"] == 3)["caution"])
         print("Live PubMed neighbors", data["reports"][0]["neighbors"], flush=True)
 
     def test_browser(self):

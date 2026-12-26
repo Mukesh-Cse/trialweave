@@ -173,6 +173,14 @@ def decide(key: UUID, number: int, data: Decision, owner=Depends(reviewer)):
             studies = sorted(set(s.strip() for s in data.studies if s.strip()))
             if data.action == "assign" and (not studies or any(len(s) > 80 for s in studies)):
                 raise HTTPException(422, "Enter a study name of 1–80 characters")
+            current_ids = set(row["reports"][number - 1]["ids"])
+            if data.action == "assign" and current_ids and not data.reason.strip():
+                for other in row["reports"]:
+                    if other["id"] == number or not other["ids"]:
+                        continue
+                    assigned = decisions.get(str(other["id"]), {}).get("studies", [])
+                    if set(studies).intersection(assigned) and current_ids.isdisjoint(other["ids"]):
+                        raise HTTPException(422, "Different trial IDs. Record a reason to confirm this assignment.")
             after = dict(action=data.action, studies=studies if data.action == "assign" else [],
                          role=data.role, reason=data.reason)
         if after is None:

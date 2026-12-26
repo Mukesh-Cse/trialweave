@@ -22,6 +22,7 @@ jobs:
           python -m playwright install chromium --only-shell
           python -m unittest discover -s pilot
           python tests/e2e.py
+          python tests/recovery.py
           docker compose exec -T api python benchmark.py
           docker compose cp api:/tmp/metrics.json metrics.json
       - if: always()

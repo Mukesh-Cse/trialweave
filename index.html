@@ -140,7 +140,11 @@ function render(){
     el('neighbors').append(box)
   }
 }
-el('add').onclick=reset
+el('add').onclick=()=>{
+  reset()
+  el('importer').reset()
+  el('kind').onchange()
+}
 el('reviews').onchange=e=>{
   const id=e.target.value
   reset()
@@ -182,7 +186,9 @@ for(const button of document.querySelectorAll('[data-action]')){
   }
 }
 el('audit').onclick=async()=>{
+  const version=generation
   const events=await api('/reviews/'+review.id+'/history')
+  if(version!==generation) return
   el('history').textContent=events.map(e=>e.at+' · '+e.actor+' · Report '+e.report+' · '+JSON.stringify(e.decision)).join('\n') || 'No decisions yet'
   el('history').hidden=!el('history').hidden
 }
