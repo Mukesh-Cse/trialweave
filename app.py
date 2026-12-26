@@ -1,9 +1,6 @@
 import csv
 import io
-import json
 import logging
-import os
-import secrets
 import threading
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -14,7 +11,8 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.responses import RedirectResponse
+from identity import reviewer, accounts, subjects, issuer, configure, basic
 from pydantic import BaseModel, Field
 
 from fastapi import Request
@@ -22,16 +20,7 @@ from prometheus_client import generate_latest, Histogram, CONTENT_TYPE_LATEST
 from intelligence import compare, initialize, similarities, rerank, MODEL
 from engine import ingest, rank
 
-users = json.loads(os.environ["REVIEWERS"])
-auth = HTTPBasic()
 log = logging.getLogger("uvicorn.error")
-
-
-def reviewer(credentials: HTTPBasicCredentials = Depends(auth)):
-    password = users.get(credentials.username)
-    if not password or not secrets.compare_digest(password.encode(), credentials.password.encode()):
-        raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Basic"})
-    return credentials.username
 
 
 def db():
@@ -80,6 +69,7 @@ async def lifespan(app):
             review uuid REFERENCES reviews, revision integer, report integer,
             actor text, previous jsonb, decision jsonb, at timestamptz DEFAULT now(),
             PRIMARY KEY(review,revision))""")
+        conn.execute("ALTER TABLE reviews ADD COLUMN IF NOT EXISTS members text[] DEFAULT '{}' NOT NULL")
         initialize(conn)
     stop = threading.Event()
     thread = threading.Thread(target=worker, args=(stop,), daemon=True)
@@ -90,6 +80,7 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+configure(app)
 
 
 latency = Histogram("trialweave_request_seconds", "HTTP duration", ["method"])
@@ -97,6 +88,8 @@ latency = Histogram("trialweave_request_seconds", "HTTP duration", ["method"])
 
 @app.middleware("http")
 async def measure(request: Request, call_next):
+    if request.method == "POST" and request.headers.get("sec-fetch-site") == "cross-site":
+        return Response(status_code=403)
     with latency.labels(request.method).time():
         response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
@@ -124,17 +117,21 @@ class Decision(BaseModel):
 
 
 def get_review(conn, key, owner, lock=False):
-    query = "SELECT * FROM reviews WHERE id=%s AND owner=%s"
-    row = conn.execute(query + (" FOR UPDATE" if lock else ""), (key, owner)).fetchone()
+    query = "SELECT * FROM reviews WHERE id=%s AND (owner=%s OR %s=ANY(members))"
+    row = conn.execute(query + (" FOR UPDATE" if lock else ""), (key, owner, owner)).fetchone()
     if not row:
         raise HTTPException(404, "Review unavailable")
     row.pop("source")
+    row["can_share"] = row["owner"] == owner
     row["learned"] = rerank(row["reports"], row["decisions"])
     return row
 
 
 @app.get("/")
-def home(owner=Depends(reviewer)):
+def home(request: Request, credentials=Depends(basic)):
+    if issuer and request.session.get("subject") not in subjects:
+        return RedirectResponse("/login")
+    reviewer(request, credentials)
     return FileResponse("index.html")
 
 
@@ -149,7 +146,7 @@ def health():
 def listing(owner=Depends(reviewer)):
     with db() as conn:
         return conn.execute("""SELECT id,name,state,revision FROM reviews
-            WHERE owner=%s ORDER BY created DESC""", (owner,)).fetchall()
+            WHERE owner=%s OR %s=ANY(members) ORDER BY created DESC""", (owner, owner)).fetchall()
 
 
 @app.post("/reviews", status_code=202)
@@ -257,3 +254,27 @@ def evidence(key: UUID, first: int, second: int, owner=Depends(reviewer)):
             conn.execute("INSERT INTO evidence VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                          (*params, Jsonb(result)))
         return dict(cached=False, **result)
+
+
+class Members(BaseModel):
+    reviewers: list[str] = Field(max_length=50)
+    revision: int
+
+
+@app.post("/reviews/{key}/members")
+def share(key: UUID, data: Members, owner=Depends(reviewer)):
+    with db() as conn:
+        row = get_review(conn, key, owner, True)
+        if not row["can_share"]:
+            raise HTTPException(403, "Only the review owner can change membership")
+        if row["revision"] != data.revision:
+            raise HTTPException(409, "Reload the latest review")
+        available = set(subjects.values()) if issuer else set(accounts)
+        names = sorted(set(data.reviewers) - {owner})
+        if not set(names) <= available:
+            raise HTTPException(422, "Unknown reviewer")
+        conn.execute("UPDATE reviews SET members=%s, revision=revision+1 WHERE id=%s", (names, key))
+        conn.execute("""INSERT INTO events(review,revision,report,actor,previous,decision)
+            VALUES(%s,%s,0,%s,%s,%s)""", (key, data.revision+1, owner,
+            Jsonb({"members": row["members"]}), Jsonb({"members": names})))
+        return get_review(conn, key, owner)

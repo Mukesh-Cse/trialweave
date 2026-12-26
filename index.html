@@ -35,6 +35,9 @@ a{color:#006c61}summary{cursor:pointer}details{margin:12px 0}article{padding:16p
 </form></section>
 <section hidden id="workspace">
 <h1 id="heading"></h1><div class="row"><span id="progress"></span><button id="audit">History</button><a class="button" id="download">Export CSV</a></div>
+<details id="access"><summary>Manage reviewers</summary>
+<label for="members">Reviewer usernames, separated by commas</label>
+<input id="members"><button id="saveMembers">Update access</button></details>
 <div hidden id="history" class="panel"></div>
 <div class="grid"><nav class="panel" id="queue"></nav><section class="panel"><div id="current"></div>
 <label for="studies">Study names</label><input id="studies" placeholder="Separate multiple studies with commas" list="known"><datalist id="known"></datalist>
@@ -110,6 +113,8 @@ function render(){
   el('workspace').hidden=false
   el('new').hidden=true
   el('history').hidden=true
+  el('access').hidden=!review.can_share
+  el('members').value=review.members.join(', ')
   el('heading').textContent=review.name
   el('download').href='/reviews/'+review.id+'/export'
   const decisions=review.decisions
@@ -200,6 +205,12 @@ for(const button of document.querySelectorAll('[data-action]')){
       reason:el('reason').value,role:el('role').value})
     if(version===generation){review=updated;render()}
   }
+}
+el('saveMembers').onclick=async()=>{
+  const version=generation
+  const reviewers=el('members').value.split(',').map(s=>s.trim()).filter(Boolean)
+  const updated=await api('/reviews/'+review.id+'/members',{reviewers,revision:review.revision})
+  if(version===generation){review=updated;render();el('message').textContent='Access updated'}
 }
 el('audit').onclick=async()=>{
   const version=generation

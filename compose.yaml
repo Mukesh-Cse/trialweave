@@ -15,9 +15,29 @@ services:
     volumes:
       - weights:/root/.ollama
     restart: unless-stopped
+  prepare:
+    image: ollama/ollama:0.6.8
+    depends_on:
+      - models
+    environment:
+      OLLAMA_HOST: http://models:11434
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for attempt in 1 2 3 4 5; do
+          if ollama pull all-minilm && ollama pull qwen2.5:0.5b; then exit 0; fi
+          sleep 4
+        done
+        exit 1
   api:
     build: .
     environment:
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_CALLBACK: ${OIDC_CALLBACK:-}
+      OIDC_SUBJECTS: ${OIDC_SUBJECTS:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
       PGHOST: db
       PGUSER: postgres
       PGPASSWORD: ${DB_PASSWORD}
@@ -25,6 +45,8 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
+      prepare:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
     restart: unless-stopped
