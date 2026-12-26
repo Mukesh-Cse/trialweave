@@ -1,4 +1,6 @@
 """Parse reports and rank neighbors. All suggestions require adjudication."""
+from collections import Counter
+import numpy as np
 import csv
 import io
 import re
@@ -81,12 +83,71 @@ def ingest(kind, text):
     return result
 
 
-def rank(rows, semantic=None):
+def trial_terms(text):
+    """Keep distinctive trial acronyms, including hyphenated names and arm suffixes."""
+    terms = set()
+    for match in re.finditer(r"\b[A-Z][A-Z0-9]{2,}(?:[-–][A-Z0-9]+)*\b", text):
+        name = match.group().replace("–", "-")
+        stem = name.split("-")[0]
+        if len(stem) < 4 and "-" not in name:
+            continue
+        if name in {"METHODS", "RESULTS", "CONCLUSIONS", "BACKGROUND", "OBJECTIVE",
+                    "CONCLUSION", "DESIGN", "PURPOSE", "IMPORTANCE", "OBJECTIVES",
+                    "INTERVENTIONS", "OUTCOMES", "CONTEXT", "PARTICIPANTS", "SETTING"}:
+            continue
+        terms.add(name)
+        if len(stem) >= 4:
+            terms.add(stem)
+    return terms
+
+
+def context_scores(rows, texts):
+    """Combine exact terms, repeated phrases and coauthor evidence across the import."""
+    terms = [trial_terms(text) for text in texts]
+    frequencies = Counter(term for group in terms for term in group)
+    authors = [set(filter(None, row["authors"].lower().split(";"))) for row in rows]
+    phrases = TfidfVectorizer(ngram_range=(2, 4), sublinear_tf=True, max_features=60000,
+                              stop_words="english", min_df=2)
+    try:
+        matrix = phrases.fit_transform(texts)
+        scores = 0.6 * (matrix @ matrix.T).toarray()
+    except ValueError:
+        # Very short reports can have no repeated phrases.
+        scores = np.zeros((len(rows), len(rows)))
+    for i, group in enumerate(terms):
+        for j in range(i):
+            common = group & terms[j]
+            specificity = max((1 - frequencies[t] / len(rows) for t in common), default=0)
+            overlap = len(authors[i] & authors[j])
+            weight = 0.85 * specificity + 0.42 * min(1, overlap / 3)
+            scores[i, j] += weight
+            scores[j, i] = scores[i, j]
+    return scores, terms
+
+
+def neighborhood_support(scores):
+    """Reward shared strong neighbors without taking transitive closure."""
+    affinities = np.maximum(scores, 0).copy()
+    np.fill_diagonal(affinities, 0)
+    if len(scores) > 7:
+        cutoff = np.partition(affinities, -6, axis=1)[:, -6]
+        affinities[affinities < cutoff[:, None]] = 0
+    affinities **= 2
+    norms = np.linalg.norm(affinities, axis=1, keepdims=True)
+    affinities /= np.maximum(norms, 1e-8)
+    return affinities @ affinities.T
+
+
+def rank(rows, semantic=None, *, enhanced=True):
     texts = [ID.sub("", r["title"] + " " + r["abstract"]) for r in rows]
     matrix = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5),
                              max_features=40000).fit_transform(["report " + t for t in texts])
     similarities = (matrix @ matrix.T).toarray()
     dense = semantic(texts) if semantic else None
+    if enhanced:
+        context, terms = context_scores(rows, texts)
+        base = similarities if dense is None else 0.6 * similarities + 0.4 * dense
+        support = neighborhood_support(base + context)
     for i, row in enumerate(rows):
         neighbors = []
         authors = set(filter(None, row["authors"].lower().split(";")))
@@ -98,6 +159,11 @@ def rank(rows, semantic=None):
             if dense is not None:
                 score = 0.6 * score + 0.4 * float(dense[i, j])
                 reasons.append(f"Semantic similarity {dense[i, j]:.2f}")
+            if enhanced:
+                common = terms[i] & terms[j]
+                if common:
+                    reasons.append("Shared terms " + ", ".join(sorted(common)))
+                score += min(1.0, context[i, j] + 0.55 * support[i, j])
             shared = set(row["ids"]) & set(other["ids"])
             repeated = any(row[key] and row[key] == other[key] for key in ("doi", "pmid"))
             conflict = bool(row["ids"] and other["ids"] and not shared)
@@ -114,7 +180,7 @@ def rank(rows, semantic=None):
                 score += min(0.25, 0.05 * len(overlap))
             if conflict:
                 reasons.append("Different trial identifiers")
-                score -= 1
+                score -= 2 if enhanced else 1
             if multiple:
                 reasons.append("Multiple trial identifiers")
             reasons.append(f"Text similarity {similarities[i, j]:.2f}")
