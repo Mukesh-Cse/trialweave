@@ -16,16 +16,20 @@ jobs:
           python-version: '3.12'
       - run: |
           docker compose up --build -d > /tmp/compose.log 2>&1 || { tail -60 /tmp/compose.log; exit 1; }
-          curl --retry 30 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:8000/health
+          curl --retry 30 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8000/health
       - run: |
           pip install -q requests playwright
           python -m playwright install chromium --only-shell
           python -m unittest discover -s pilot
           python tests/e2e.py
+          docker compose exec -T api python benchmark.py
+          docker compose cp api:/tmp/metrics.json metrics.json
       - if: always()
         run: docker compose logs --tail 60 api
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: review-screen
-          path: review.png
+          path: |
+            review.png
+            metrics.json
