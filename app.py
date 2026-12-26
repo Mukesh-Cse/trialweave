@@ -1,0 +1,212 @@
+import csv
+import io
+import json
+import logging
+import os
+import secrets
+import threading
+from contextlib import asynccontextmanager
+from typing import Literal
+from uuid import UUID, uuid4
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi.responses import FileResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel, Field
+
+from engine import ingest, rank
+
+users = json.loads(os.environ["REVIEWERS"])
+auth = HTTPBasic()
+log = logging.getLogger("uvicorn.error")
+
+
+def reviewer(credentials: HTTPBasicCredentials = Depends(auth)):
+    password = users.get(credentials.username)
+    if not password or not secrets.compare_digest(password.encode(), credentials.password.encode()):
+        raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Basic"})
+    return credentials.username
+
+
+def db():
+    return psycopg.connect(row_factory=dict_row)
+
+
+def process():
+    with db() as conn:
+        job = conn.execute("""SELECT * FROM reviews WHERE state='queued'
+            ORDER BY created FOR UPDATE SKIP LOCKED LIMIT 1""").fetchone()
+        if not job:
+            return False
+        try:
+            rows = rank(ingest(job["kind"], job["source"]))
+        except Exception as exc:
+            message = str(exc) if isinstance(exc, ValueError) else "Import failed. Retry later."
+            log.warning("import_failed id=%s type=%s", job["id"], type(exc).__name__)
+            conn.execute("UPDATE reviews SET state='failed', error=%s WHERE id=%s",
+                         (message, job["id"]))
+        else:
+            conn.execute("UPDATE reviews SET state='ready', reports=%s, source='' WHERE id=%s",
+                         (Jsonb(rows), job["id"]))
+            log.info("import_ready id=%s reports=%d", job["id"], len(rows))
+        return True
+
+
+def worker(stop):
+    while not stop.is_set():
+        try:
+            if not process():
+                stop.wait(0.7)
+        except Exception:
+            log.exception("Worker failed")
+            stop.wait(3)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    with db() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS reviews (
+            id uuid PRIMARY KEY, owner text NOT NULL, name text NOT NULL,
+            kind text NOT NULL, source text NOT NULL, state text DEFAULT 'queued',
+            error text, created timestamptz DEFAULT now(), reports jsonb DEFAULT '[]',
+            decisions jsonb DEFAULT '{}', revision integer DEFAULT 0)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS events (
+            review uuid REFERENCES reviews, revision integer, report integer,
+            actor text, previous jsonb, decision jsonb, at timestamptz DEFAULT now(),
+            PRIMARY KEY(review,revision))""")
+    stop = threading.Event()
+    thread = threading.Thread(target=worker, args=(stop,), daemon=True)
+    thread.start()
+    yield
+    stop.set()
+    thread.join(timeout=3)
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+class Import(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    kind: Literal["csv", "ris", "pmid"]
+    source: str = Field(min_length=1, max_length=3000000)
+    id: UUID = Field(default_factory=uuid4)
+
+
+class Decision(BaseModel):
+    revision: int
+    action: Literal["assign", "defer", "undo", "separate"]
+    studies: list[str] = Field(default_factory=list, max_length=10)
+    role: Literal["Primary", "Secondary", "Follow-up", "Protocol", "Correction", "Unknown"] = "Unknown"
+    reason: str = Field(default="", max_length=1000)
+
+
+def get_review(conn, key, owner, lock=False):
+    query = "SELECT * FROM reviews WHERE id=%s AND owner=%s"
+    row = conn.execute(query + (" FOR UPDATE" if lock else ""), (key, owner)).fetchone()
+    if not row:
+        raise HTTPException(404, "Review unavailable")
+    row.pop("source")
+    return row
+
+
+@app.get("/")
+def home(owner=Depends(reviewer)):
+    return FileResponse("index.html")
+
+
+@app.get("/health")
+def health():
+    with db() as conn:
+        conn.execute("SELECT 1")
+    return {"ok": True}
+
+
+@app.get("/reviews")
+def listing(owner=Depends(reviewer)):
+    with db() as conn:
+        return conn.execute("""SELECT id,name,state,revision FROM reviews
+            WHERE owner=%s ORDER BY created DESC""", (owner,)).fetchall()
+
+
+@app.post("/reviews", status_code=202)
+def create(data: Import, owner=Depends(reviewer)):
+    with db() as conn:
+        conn.execute("""INSERT INTO reviews(id,owner,name,kind,source) VALUES(%s,%s,%s,%s,%s)
+            ON CONFLICT DO NOTHING""", (data.id, owner, data.name, data.kind, data.source))
+        return get_review(conn, data.id, owner)
+
+
+@app.get("/reviews/{key}")
+def detail(key: UUID, owner=Depends(reviewer)):
+    with db() as conn:
+        return get_review(conn, key, owner)
+
+
+@app.get("/reviews/{key}/history")
+def history(key: UUID, owner=Depends(reviewer)):
+    with db() as conn:
+        get_review(conn, key, owner)
+        return conn.execute("SELECT * FROM events WHERE review=%s ORDER BY revision DESC",
+                            (key,)).fetchall()
+
+
+@app.post("/reviews/{key}/reports/{number}")
+def decide(key: UUID, number: int, data: Decision, owner=Depends(reviewer)):
+    with db() as conn:
+        row = get_review(conn, key, owner, True)
+        if row["revision"] != data.revision:
+            raise HTTPException(409, "Review changed. Reload before saving.")
+        if not 1 <= number <= len(row["reports"]):
+            raise HTTPException(404, "Unknown report")
+        decisions = row["decisions"]
+        before = decisions.get(str(number))
+        if data.action == "undo":
+            event = conn.execute("""SELECT previous FROM events WHERE review=%s AND report=%s
+                ORDER BY revision DESC LIMIT 1""", (key, number)).fetchone()
+            if not event:
+                raise HTTPException(409, "No prior decision")
+            after = event["previous"]
+        else:
+            studies = sorted(set(s.strip() for s in data.studies if s.strip()))
+            if data.action == "assign" and (not studies or any(len(s) > 80 for s in studies)):
+                raise HTTPException(422, "Enter a study name of 1–80 characters")
+            after = dict(action=data.action, studies=studies if data.action == "assign" else [],
+                         role=data.role, reason=data.reason)
+        if after is None:
+            decisions.pop(str(number), None)
+        else:
+            decisions[str(number)] = after
+        conn.execute("INSERT INTO events(review,revision,report,actor,previous,decision) VALUES(%s,%s,%s,%s,%s,%s)",
+                     (key, data.revision + 1, number, owner, Jsonb(before), Jsonb(after)))
+        conn.execute("UPDATE reviews SET revision=revision+1, decisions=%s WHERE id=%s",
+                     (Jsonb(decisions), key))
+        return get_review(conn, key, owner)
+
+
+def safe(value):
+    text = str(value)
+    return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+
+
+@app.get("/reviews/{key}/export")
+def export(key: UUID, owner=Depends(reviewer)):
+    with db() as conn:
+        row = get_review(conn, key, owner)
+    if row["state"] != "ready":
+        raise HTTPException(409, "Review unavailable")
+    stream = io.StringIO()
+    writer = csv.writer(stream)
+    writer.writerow(["revision", "report", "title", "pmid", "doi", "registry_mentions",
+                     "status", "study", "role", "reason"])
+    for report in row["reports"]:
+        decision = row["decisions"].get(str(report["id"]), {})
+        for study in decision.get("studies") or [""]:
+            writer.writerow(map(safe, [row["revision"], report["id"], report["title"],
+                report["pmid"], report["doi"], " ".join(report["ids"]),
+                decision.get("action", "pending"), study, decision.get("role", ""),
+                decision.get("reason", "")]))
+    return Response(stream.getvalue(), media_type="text/csv", headers={
+        "Content-Disposition": f'attachment; filename="review-{key}-v{row["revision"]}.csv"'})

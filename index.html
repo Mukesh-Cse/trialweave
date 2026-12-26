@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TrialWeave · Evidence review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#18323a;font:15px/1.55 system-ui}
+header{background:#12373c;color:white;display:flex;align-items:center;gap:18px;padding:18px 5%;flex-wrap:wrap}
+strong{font-size:23px;letter-spacing:-.7px}main{max-width:1450px;margin:auto;padding:3% 5%}
+h1,h2,h3{line-height:1.25;margin:0 0 16px}h1{font-size:30px}h2{font-size:21px}
+button,input,textarea,select,.button{font:inherit;border:1px solid #cbd8db;background:white;color:inherit;padding:9px 13px;border-radius:7px;max-width:100%}
+button,.button{cursor:pointer;text-decoration:none;color:#15454a;font-weight:600}
+button:hover,.button:hover{background:#e2f5ef}button.primary,.primary{background:#006c61;color:white;border-color:#006c61}
+header select{color:#14393f;max-width:320px}header strong{margin-right:auto}
+.panel{padding:24px;border:1px solid #dfe6e7;border-radius:13px;background:white;min-width:0;overflow-wrap:anywhere}
+#new{max-width:700px;margin:4vh auto}label{display:block;font-weight:600;margin:12px 0 5px}
+textarea,input{width:100%}textarea{resize:vertical}small,.muted{color:#527078}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:15px 0}
+.grid{display:grid;grid-template-columns:26% 1fr 1fr;gap:16px;align-items:start}
+#queue{max-height:72vh;overflow:auto;padding:8px}#queue button{width:100%;text-align:left;border:0;margin:3px 0;font-size:14px}
+#queue .active{background:#d9f1ed;border-left:4px solid #00796d}#queue small{display:block;margin-bottom:4px}
+a{color:#006c61}summary{cursor:pointer}details{margin:12px 0}article{padding:16px 0;border-top:1px solid #dce5e6}
+.caution,#message{color:#9e4512}#message{font-weight:600}#history{white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:900px){.grid{grid-template-columns:1fr}#queue{max-height:240px}}
+</style></head>
+<body><header><strong>TrialWeave</strong><select id="reviews" aria-label="Open review"></select><button id="add">New review</button></header>
+<main><div role="status" id="message"></div>
+<section class="panel" id="new"><h1>Import reports</h1>
+<form id="importer">
+<label for="name">Review name</label><input id="name" required maxlength="100" placeholder="Blood pressure outcomes">
+<div class="row"><select id="kind" aria-label="Source"><option value="pmid">PubMed IDs</option><option value="csv">CSV</option><option value="ris">RIS</option></select>
+<button type="button" id="sample">Use SPRINT and ACCORD example</button></div>
+<label for="source" id="help">Enter 2–100 PubMed IDs, separated by commas or spaces</label>
+<textarea id="source" rows="6" required></textarea>
+<input type="file" id="file" accept=".csv,.ris,.txt" aria-label="Upload records">
+<div class="row"><button class="primary">Import reports</button></div>
+</form></section>
+<section hidden id="workspace">
+<h1 id="heading"></h1><div class="row"><span id="progress"></span><button id="audit">History</button><a class="button" id="download">Export CSV</a></div>
+<div hidden id="history" class="panel"></div>
+<div class="grid"><nav class="panel" id="queue"></nav><section class="panel"><div id="current"></div>
+<label for="studies">Study names</label><input id="studies" placeholder="Separate multiple studies with commas" list="known"><datalist id="known"></datalist>
+<label for="role">Report role</label><select id="role"><option>Unknown</option><option>Primary</option><option>Secondary</option><option>Follow-up</option><option>Protocol</option><option>Correction</option></select>
+<label for="reason">Decision notes</label><textarea id="reason" rows="2" maxlength="1000"></textarea>
+<div class="row"><button class="primary" data-action="assign">Assign</button><button data-action="separate">Keep separate</button><button data-action="defer">Defer</button><button data-action="undo">Undo</button></div>
+</section><aside class="panel"><h2>Related reports</h2><small>Check the source before grouping. Similarity scores measure text overlap.</small><div id="neighbors"></div></aside></div></section>
+</main><script>
+const el = id => document.getElementById(id)
+let review, selected = 1, timer, generation = 0
+function node(tag, text, cls=''){
+  const item=document.createElement(tag)
+  item.textContent=text
+  item.className=cls
+  return item
+}
+async function api(url, data){
+  const response=await fetch(url,data ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)} : {})
+  const body=await response.json()
+  if(!response.ok) throw Error(typeof body.detail==='string'?body.detail:'Check the submitted fields')
+  return body
+}
+function error(e){el('message').textContent=e.message}
+window.onunhandledrejection=e=>error(e.reason)
+async function list(){
+  const rows=await api('/reviews')
+  el('reviews').replaceChildren(new Option('Open review',''),...rows.map(r=>new Option(r.name,r.id)))
+  if(review) el('reviews').value=review.id
+}
+function reset(){
+  generation++
+  clearTimeout(timer)
+  review=null
+  selected=1
+  el('new').hidden=false
+  el('workspace').hidden=true
+  el('message').textContent=''
+  el('reviews').value=''
+}
+async function openReview(id,version){
+  const data=await api('/reviews/'+id)
+  if(version!==generation) return
+  if(data.state==='queued'){
+    el('message').textContent='Retrieving and comparing reports…'
+    timer=setTimeout(()=>openReview(id,version),900)
+    return
+  }
+  if(data.state==='failed') throw Error(data.error)
+  review=data
+  el('reviews').value=id
+  render()
+}
+function card(report){
+  const box=node('article','')
+  box.append(node('h3',report.title),node('small',report.ids.join(' · ') || 'No trial ID found'))
+  if(report.pmid){
+    const link=node('a',' · PMID '+report.pmid)
+    link.href='https://pubmed.ncbi.nlm.nih.gov/'+report.pmid+'/'
+    link.target='_blank'
+    link.rel='noopener'
+    box.append(link)
+  }
+  if(report.doi) box.append(node('p',report.doi))
+  if(report.abstract){
+    const details=node('details','')
+    details.append(node('summary','Abstract'),node('p',report.abstract))
+    box.append(details)
+  }
+  return box
+}
+function render(){
+  el('message').textContent=''
+  el('workspace').hidden=false
+  el('new').hidden=true
+  el('history').hidden=true
+  el('heading').textContent=review.name
+  el('download').href='/reviews/'+review.id+'/export'
+  const decisions=review.decisions
+  const completed=Object.values(decisions).filter(d=>d.action!=='defer').length
+  el('progress').textContent=completed+' of '+review.reports.length+' resolved · Revision '+review.revision
+  el('queue').replaceChildren()
+  for(const item of review.reports){
+    const button=node('button',item.title,item.id===selected?'active':'')
+    const decision=decisions[item.id]
+    button.prepend(node('small',item.id+' · '+(decision?.studies.join(', ') || decision?.action || 'Pending')))
+    button.onclick=()=>{selected=item.id;render()}
+    el('queue').append(button)
+  }
+  const item=review.reports[selected-1]
+  const decision=decisions[selected]
+  el('current').replaceChildren(node('h2','Report '+selected),card(item))
+  el('studies').value=decision?.studies.join(', ') || ''
+  el('role').value=decision?.role || item.role
+  el('reason').value=decision?.reason || ''
+  const names=new Set(Object.values(decisions).flatMap(d=>d.studies))
+  el('known').replaceChildren(...Array.from(names,n=>new Option(n,n)))
+  el('neighbors').replaceChildren()
+  for(const match of item.neighbors){
+    const box=card(review.reports[match.id-1])
+    const label=decisions[match.id]?.studies.join(', ') || 'Unassigned'
+    box.prepend(node('p','Report '+match.id+' · '+label))
+    box.append(node('p',match.reasons.join(' · '),match.caution?'caution':'muted'))
+    el('neighbors').append(box)
+  }
+}
+el('add').onclick=reset
+el('reviews').onchange=e=>{
+  const id=e.target.value
+  reset()
+  if(id) openReview(id,generation)
+}
+el('kind').onchange=()=>{
+  el('help').textContent={pmid:'Enter 2–100 PubMed IDs, separated by commas or spaces',csv:'CSV with title and optional pmid, doi, abstract, authors, nct',ris:'RIS records with TI or T1 and ER terminators'}[el('kind').value]
+}
+el('sample').onclick=()=>{
+  el('kind').value='pmid'
+  el('kind').onchange()
+  el('name').value='SPRINT and ACCORD'
+  el('source').value='26551272, 39819096, 20228401, 37646208'
+}
+el('file').onchange=async e=>{
+  const file=e.target.files[0]
+  if(!file) return
+  el('kind').value=file.name.toLowerCase().endsWith('.ris')?'ris':'csv'
+  el('kind').onchange()
+  el('source').value=await file.text()
+}
+el('importer').onsubmit=async e=>{
+  e.preventDefault()
+  const version=++generation
+  e.submitter.disabled=true
+  try{
+    const data=await api('/reviews',{name:el('name').value,kind:el('kind').value,source:el('source').value})
+    await list()
+    await openReview(data.id,version)
+  }finally{e.submitter.disabled=false}
+}
+for(const button of document.querySelectorAll('[data-action]')){
+  button.onclick=async()=>{
+    const version=generation
+    const updated=await api('/reviews/'+review.id+'/reports/'+selected,{
+      revision:review.revision,action:button.dataset.action,studies:el('studies').value.split(','),
+      reason:el('reason').value,role:el('role').value})
+    if(version===generation){review=updated;render()}
+  }
+}
+el('audit').onclick=async()=>{
+  const events=await api('/reviews/'+review.id+'/history')
+  el('history').textContent=events.map(e=>e.at+' · '+e.actor+' · Report '+e.report+' · '+JSON.stringify(e.decision)).join('\n') || 'No decisions yet'
+  el('history').hidden=!el('history').hidden
+}
+list()
+</script></body></html>
