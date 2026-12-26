@@ -1,8 +1,74 @@
 # TrialWeave
 
-Review clinical trial publications in a private workspace. Import reports, compare related papers, assign one or more study names, and export a revisioned CSV. Every grouping is an explicit reviewer decision.
+**Find the papers that belong to the same clinical trial.** TrialWeave helps systematic reviewers spot overlapping evidence before they count the same participants twice.
 
-## Run on GitHub
+[![Integration tests](https://github.com/Mukesh-Cse/trialweave/actions/workflows/integration.yml/badge.svg?branch=main)](https://github.com/Mukesh-Cse/trialweave/actions/workflows/integration.yml)
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Mukesh-Cse/trialweave)
+
+[Run the demo](#run-the-demo) · [Benchmark](#retrieval-benchmark) · [Architecture](#architecture) · [Verified build](https://github.com/Mukesh-Cse/trialweave/actions/runs/51990081389)
+
+## Four papers, two trials
+
+Two studies can use the same blood-pressure targets. One trial can generate papers on completely different outcomes. A single paper can even analyze both trials. The built-in demo covers all three cases.
+
+| Publication | What a reviewer should notice | Study assignment |
+|---|---|---|
+| [SPRINT primary report](https://pubmed.ncbi.nlm.nih.gov/26551272/) | 9,361 participants without diabetes | SPRINT |
+| [Cognitive follow-up](https://pubmed.ncbi.nlm.nih.gov/39819096/) | A different outcome measured later in the SPRINT cohort | SPRINT |
+| [ACCORD blood-pressure trial](https://pubmed.ncbi.nlm.nih.gov/20228401/) | Similar treatment targets, 4,733 participants with type 2 diabetes | ACCORD |
+| [Combined secondary analysis](https://pubmed.ncbi.nlm.nih.gov/37646208/) | The authors used data from both trials | SPRINT and ACCORD |
+
+In the live PubMed integration test, the SPRINT follow-up ranks first for the primary report. The API flags the ACCORD comparison for review. A reviewer can inspect source passages, record a decision and undo it without losing the audit trail. [Browser and API tests](tests/e2e.py)
+
+## Retrieval benchmark
+
+**Hybrid retrieval improved precision@10 by 5.54 percentage points** on 65 PubMed reports from SPRINT, ACCORD and ALLHAT. The benchmark masks registration numbers in the text and excludes each query report from its own results.
+
+| Retrieval method | Precision@10 | Recall@10 |
+|---|---:|---:|
+| Character TF-IDF and author overlap | 70.31% | 33.90% |
+| **TF-IDF, MiniLM and author overlap** | **75.85%** | **36.62%** |
+| Identifier control using the reference labels | 100.00% | 48.39% |
+
+Each report has 20 or 21 relevant neighbors. Returning ten caps average recall at 48.39%, even with perfect ordering. The registry labels are proxies for study identity. The experiment measures retrieval within three known families. Reviewer time savings and accuracy on unseen trial families remain open questions.
+
+[Reproduce the benchmark](benchmark.py) · [Inspect the 65 PMIDs](pilot/manifest.json) · [View run logs and artifacts](https://github.com/Mukesh-Cse/trialweave/actions/runs/51990081389#artifacts)
+
+### Why the system keeps a reviewer in control
+
+An early experiment assigned papers directly to trial families. A TF-IDF classifier recovered 20.68% of same-trial pairs, below the 28.27% title-acronym baseline. Both methods produced 13 false links. That result changed the design. TrialWeave ranks candidates and shows conflicting evidence before a reviewer groups papers. The pilot scored pair assignments, while the table above scores retrieval. [Pilot results](pilot/README.md)
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A[PubMed · CSV · RIS] --> B[FastAPI intake]
+    B --> C[(PostgreSQL job queue)]
+    C --> D[Normalize identifiers and authors]
+    D --> E[Character TF-IDF]
+    D --> F[MiniLM embeddings in pgvector]
+    E --> G[Hybrid ranking and conflict checks]
+    F --> G
+    G --> H[Top 10 candidates]
+    H --> I[Reviewer workspace]
+    I -->|Compare evidence| J[Qwen selects passage indexes]
+    J --> K[Verify source offsets]
+    K --> I
+    I -->|Assign or defer| L[(Decisions and audit history)]
+    L --> M[Versioned CSV export]
+    L -->|Feedback| N[Logistic regression reranker]
+    N --> H
+```
+
+| Engineering decision | Implementation |
+|---|---|
+| Combine lexical and semantic evidence | A 60/40 blend of character TF-IDF and MiniLM similarity forms the text score. Author overlap, matching identifiers and conflicts adjust the ranking. [Ranking code](engine.py) |
+| Constrain the language model | Qwen 2.5 0.5B selects passage indexes from a bounded list. The service checks offsets and returns the original text. A failed model call falls back to labeled titles. [Inference and validation](intelligence.py) |
+| Learn from the current review | Logistic regression reranks candidates once the review has at least three positive and three negative single-study pairs. Undo recomputes the model. [Feedback test](tests/feedback.py) |
+| Protect concurrent edits | PostgreSQL row locks and revision checks prevent stale writes. Decisions and audit events commit together. [API and worker](app.py) |
+| Make failures observable | Prometheus metrics track latency, tokens and fallback counts. CI restarts the API and restores a database backup into a separate database. [Recovery test](tests/recovery.py) · [Restore test](tests/restore.sh) |
+
+## Run the demo
 
 Open **Code → Codespaces → Create codespace on main** in GitHub. Use a Docker-enabled codespace. In its terminal, run the following commands. Store the generated password in a password manager before closing the session.
 
@@ -16,34 +82,30 @@ docker compose up --build -d
 
 Open private forwarded port 8000 and sign in as **reviewer**. Keep the port private and use HTTPS. The default Compose configuration limits the API to loopback. PostgreSQL uses a named volume. Retain the database password when recreating the deployment. Set REVIEWERS to a JSON object mapping usernames to unique high-entropy passwords. Owners can grant or revoke access in **Manage reviewers**. Each reviewer sees the reviews they own or share.
 
-## Try a complete review
+### Review the example
 
-1. Select **Use SPRINT and ACCORD example**, then **Import reports**. PubMed supplies four publications including a combined analysis. Review the title, abstract, identifiers and neighboring reports.
+1. Select **Use SPRINT and ACCORD example**, then **Import reports**. PubMed supplies four publications including a combined analysis. Review the title, abstract, identifiers and neighboring reports. Select **Compare evidence** to inspect the two source passages.
 2. Assign the primary report and cognitive follow-up to SPRINT. Use ACCORD for the diabetes trial. For the combined analysis, enter both names separated by a comma. Check the original publication before accepting a relationship.
 3. Review **History**, undo a decision and inspect the new revision. **Keep separate** records a standalone report. **Defer** marks an unresolved decision. Export includes pending and deferred rows. Each accepted membership has a separate row.
 4. To resume, choose the saved review in the header. Reload a stale tab before saving if another tab changed the review.
 
 CSV input uses UTF-8 with a title column. Optional columns are pmid, doi, nct, abstract and authors. Separate authors with semicolons. RIS supports TI/T1, AB/N2, AU/A1, DO, N1 and ER. Imports preserve repeated reports. Enter 2–100 PubMed IDs or import 2–500 CSV/RIS records up to three million characters. Use only material authorized for processing.
 
-## Service design
 
-- FastAPI serves the browser and the API documented at /docs. Use HTTP Basic over HTTPS. POST /reviews enqueues work. A client-supplied UUID identifies a retry. The worker claims a PostgreSQL row with a transaction lock and processes one import at a time per API process. An interrupted transaction releases the claim. A failed import remains visible and can be resubmitted as a new review.
-- MiniLM embeddings stored in pgvector contribute 40% of the text score and character n-gram TF-IDF contributes 60%. Shared authors, registry mentions and publication identifiers contribute additional evidence. Conflicting and multiple trial IDs display warnings. Scores are uncalibrated. Report role suggestions use title rules. A shared ID can be a background reference.
-- Each save checks the revision while locking the review, writes the decision and appends an audit event atomically. Undo restores the previous state of that report. A second undo reverses that restoration.
-- GET /health checks database connectivity. Inspect service activity with `docker compose logs api`. Back up the PostgreSQL volume before maintenance. The authenticated /metrics endpoint exposes request and inference duration histograms, token counts and model fallback counters. See [operations](ops/README.md) for deployment, authentication and recovery.
 
-## Model behavior
+### Verify the stack
 
-Compose provisions both models in an internal Ollama service. **Compare evidence** asks Qwen 2.5 0.5B to select a passage from each report. The API validates the selected offsets and returns the original text. Cached selections are scoped to a review and report pair. If inference fails the UI labels the title fallback. Reviewers must judge whether the selected passages support the link.
+The first startup downloads both models into an Ollama volume. Once the service is ready, run these checks in the same Codespaces terminal.
 
-After three positive and three negative single-study neighbor pairs have been reviewed, a logistic regression model reranks the top ten using reviewer feedback. Multi-study assignments are excluded from training. Scores determine ordering only. Undo recalculates the model from current assignments.
+```bash
+curl -fsS http://127.0.0.1:8000/health
+docker compose exec -T api python benchmark.py
+```
 
-## Verification
+The [integration workflow](.github/workflows/integration.yml) exercises the real models, live PubMed requests, Chromium review flow, access revocation, conflict handling and database recovery. Its artifact includes a browser screenshot and machine-readable metrics. The OpenID Connect test uses a simulated identity provider.
 
-[Integration workflow](.github/workflows/integration.yml) runs PostgreSQL and the application in Docker, exercises API authorization, stale writes, RIS and CSV imports, live PubMed retrieval, Chromium interaction, history and downloads. Its artifact contains a screenshot and retrieval metrics. The benchmark masks NCT identifiers in text and compares against a control using the reference labels as identifiers. The control demonstrates the effect of identifiers by construction. Pair assignment and candidate retrieval measure different tasks.
+## Technical documentation
 
-The [first successful integration run](https://github.com/Mukesh-Cse/trialweave/actions/runs/51985818828) measured 70.31% precision@10 and 33.90% recall@10 on 65 masked reports. The identifier control reached 100% and 48.39% respectively. Each report has more than ten relevant neighbors. No method can recover them all in ten suggestions. These proxy labels measure retrieval within three known trial families. Independent reviewer accuracy and time savings remain unmeasured.
-
-[Public-data pilot](pilot/README.md) · [Research](docs/opportunities.md) · [Proposed architecture](docs/design.md) · [Evaluation protocol](docs/evaluation.md) · [Longer-term roadmap](docs/roadmap.md)
-
-The design documents describe optional and future capabilities. The application requires a human decision for each assignment. Published benchmarks use registry labels and do not establish clinical validity.
+- [Operations](ops/README.md) covers deployment, institutional authentication, metrics, backups and restoration.
+- [Evaluation protocol](docs/evaluation.md) defines the planned blinded reviewer study and acceptance criteria.
+- [Design proposal](docs/design.md) and [roadmap](docs/roadmap.md) describe the broader research direction and future capabilities.
