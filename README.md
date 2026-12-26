@@ -14,7 +14,7 @@ echo "$REVIEW_PASSWORD"
 docker compose up --build -d
 ```
 
-Open private forwarded port 8000 and sign in as **reviewer**. Keep the port private and use HTTPS. The default Compose configuration limits the API to loopback. PostgreSQL uses a named volume. Retain the database password when recreating the deployment. Set REVIEWERS to a JSON object mapping usernames to unique high-entropy passwords. Each username owns a separate review list.
+Open private forwarded port 8000 and sign in as **reviewer**. Keep the port private and use HTTPS. The default Compose configuration limits the API to loopback. PostgreSQL uses a named volume. Retain the database password when recreating the deployment. Set REVIEWERS to a JSON object mapping usernames to unique high-entropy passwords. Owners can grant or revoke access in **Manage reviewers**. Each reviewer sees the reviews they own or share.
 
 ## Try a complete review
 
@@ -28,9 +28,15 @@ CSV input uses UTF-8 with a title column. Optional columns are pmid, doi, nct, a
 ## Service design
 
 - FastAPI serves the browser and the API documented at /docs. Use HTTP Basic over HTTPS. POST /reviews enqueues work. A client-supplied UUID identifies a retry. The worker claims a PostgreSQL row with a transaction lock and processes one import at a time per API process. An interrupted transaction releases the claim. A failed import remains visible and can be resubmitted as a new review.
-- Character n-gram TF-IDF ranks report text. Shared authors, registry mentions and publication identifiers contribute additional evidence. Conflicting and multiple trial IDs display warnings. Scores are uncalibrated. Report role suggestions use title rules. A shared ID can be a background reference.
+- MiniLM embeddings stored in pgvector contribute 40% of the text score and character n-gram TF-IDF contributes 60%. Shared authors, registry mentions and publication identifiers contribute additional evidence. Conflicting and multiple trial IDs display warnings. Scores are uncalibrated. Report role suggestions use title rules. A shared ID can be a background reference.
 - Each save checks the revision while locking the review, writes the decision and appends an audit event atomically. Undo restores the previous state of that report. A second undo reverses that restoration.
-- GET /health checks database connectivity. Inspect service activity with `docker compose logs api`. Back up the PostgreSQL volume before maintenance. The current service uses basic authentication and isolated personal workspaces. Institutional SSO, shared adjudication, automated backups and managed hosting remain future work.
+- GET /health checks database connectivity. Inspect service activity with `docker compose logs api`. Back up the PostgreSQL volume before maintenance. The authenticated /metrics endpoint exposes request and inference duration histograms, token counts and model fallback counters. See [operations](ops/README.md) for deployment, authentication and recovery.
+
+## Model behavior
+
+Compose provisions both models in an internal Ollama service. **Compare evidence** asks Qwen 2.5 0.5B to select a passage from each report. The API validates the selected offsets and returns the original text. Cached selections are scoped to a review and report pair. If inference fails the UI labels the title fallback. Reviewers must judge whether the selected passages support the link.
+
+After three positive and three negative single-study neighbor pairs have been reviewed, a logistic regression model reranks the top ten using reviewer feedback. Multi-study assignments are excluded from training. Scores determine ordering only. Undo recalculates the model from current assignments.
 
 ## Verification
 
@@ -40,4 +46,4 @@ The [first successful integration run](https://github.com/Mukesh-Cse/trialweave/
 
 [Public-data pilot](pilot/README.md) · [Research](docs/opportunities.md) · [Proposed architecture](docs/design.md) · [Evaluation protocol](docs/evaluation.md) · [Longer-term roadmap](docs/roadmap.md)
 
-The design documents describe optional and future capabilities. This release uses deterministic evidence checks and text matching. It has no external model dependency. It does not perform autonomous merges or offer clinical recommendations.
+The design documents describe optional and future capabilities. The application requires a human decision for each assignment. Published benchmarks use registry labels and do not establish clinical validity.

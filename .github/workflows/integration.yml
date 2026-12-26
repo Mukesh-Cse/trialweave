@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: |
-          docker compose up --build -d > /tmp/compose.log 2>&1 || { tail -30 /tmp/compose.log; docker compose logs --tail 8 prepare | tail -c 1000; exit 1; }
+          bash ops/deploy.sh > /tmp/compose.log 2>&1 || { tail -30 /tmp/compose.log; docker compose logs --tail 8 prepare | tail -c 1000; exit 1; }
           curl --retry 30 --retry-all-errors --retry-delay 2 -fsS http://127.0.0.1:8000/health
       - run: |
           pip install -q requests playwright
@@ -26,6 +26,7 @@ jobs:
           docker compose exec -T api python check_feedback.py
           python tests/models.py
           python tests/recovery.py
+          bash tests/restore.sh
           docker compose exec -T api python benchmark.py
           docker compose cp api:/tmp/metrics.json metrics.json
       - if: always()

@@ -1,0 +1,36 @@
+name: Deploy TrialWeave
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 2 * * *'
+permissions:
+  contents: read
+concurrency: trialweave-production
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main' && vars.TRIALWEAVE_HOST_READY == 'true'
+    runs-on: [self-hosted, linux, trialweave]
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Deploy or back up
+        env:
+          COMPOSE_PROJECT_NAME: trialweave
+          BACKUP_DIRECTORY: /var/backups/trialweave
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          REVIEWERS: ${{ secrets.REVIEWERS }}
+          OIDC_ISSUER: ${{ vars.OIDC_ISSUER }}
+          OIDC_CLIENT_ID: ${{ vars.OIDC_CLIENT_ID }}
+          OIDC_CLIENT_SECRET: ${{ secrets.OIDC_CLIENT_SECRET }}
+          OIDC_CALLBACK: ${{ vars.OIDC_CALLBACK }}
+          OIDC_SUBJECTS: ${{ secrets.OIDC_SUBJECTS }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            bash ops/backup.sh
+          else
+            bash ops/deploy.sh
+          fi
